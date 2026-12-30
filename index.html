@@ -10,20 +10,10 @@
 
     <title>Management Dashboard</title>
 
-    <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-
     <link
         rel="stylesheet"
         href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css"
     >
-
-    <link
-        rel="stylesheet"
-        href="https://cdn.jsdelivr.net/npm/swiper@11/swiper-bundle.min.css"
-    >
-
-    <script src="https://cdn.jsdelivr.net/npm/swiper@11/swiper-bundle.min.js"></script>
 
     <style>
         :root {
@@ -311,6 +301,9 @@
             background: var(--bg);
         }
 
+        [hidden] { display: none !important; }
+        #dashboard-app[aria-hidden="true"] { visibility: hidden; }
+
         input[type="checkbox"] {
             transform: scale(1.3);
             accent-color: var(--gold);
@@ -321,11 +314,12 @@
 <body>
 
 <div id="loading">
-    <i class="fas fa-circle-notch fa-spin fa-2x"></i>
-    <p id="loading-text">Authenticating...</p>
+    <i class="fas fa-circle-notch fa-spin fa-2x" id="loading-spinner" aria-hidden="true"></i>
+    <p id="loading-text" role="status">本人確認中…</p>
+    <button type="button" class="year-btn" id="dashboard-retry" hidden>再試行</button>
 </div>
 
-<div class="swiper">
+<div class="swiper" id="dashboard-app" hidden aria-hidden="true">
     <div class="swiper-wrapper" id="main-wrapper">
 
         <!-- =====================================================
@@ -750,6 +744,47 @@
     let c4 = null;
 
     let swiperInstance = null;
+    let dashboardLoad = null;
+    let dashboardToken = null;
+    const dashboardSlides = [1, 2, 3, 4].map(level => document.getElementById(`slide-${level}`));
+    const dashboardLabels = dashboardSlides.flatMap(slide => [...slide.querySelectorAll('[id^="label-"], [id^="title-"]')]
+        .map(node => [node, node.textContent]));
+
+    const dashboardDependencies = [
+        ["liff", "https://static.line-scdn.net/liff/edge/versions/2.31.1/sdk.js"],
+        ["Chart", "https://cdn.jsdelivr.net/npm/chart.js@4.6.3/dist/chart.umd.min.js"],
+        ["Swiper", "https://cdn.jsdelivr.net/npm/swiper@11.2.10/swiper-bundle.min.js"],
+        [null, "https://cdn.jsdelivr.net/npm/swiper@11.2.10/swiper-bundle.min.css"],
+    ];
+    const loadedStylesheets = new Set();
+
+    function withinLoadDeadline(promise, signal) {
+        return new Promise((resolve, reject) => {
+            const abort = () => reject(signal.reason);
+            if (signal.aborted) return abort();
+            signal.addEventListener('abort', abort, { once: true });
+            promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+        });
+    }
+
+    async function loadDashboardDependency(name, url, signal) {
+        if (name ? Boolean(window[name]) : loadedStylesheets.has(url)) return;
+        const element = document.createElement(name ? 'script' : 'link');
+        if (name) element.src = url;
+        else { element.rel = 'stylesheet'; element.href = url; }
+        try {
+            await withinLoadDeadline(new Promise((resolve, reject) => {
+                element.onload = resolve;
+                element.onerror = () => reject(new Error('dashboard_dependency_unavailable'));
+                document.head.append(element);
+            }), signal);
+            if (name && !window[name]) throw new Error('dashboard_dependency_unavailable');
+            if (!name) loadedStylesheets.add(url);
+        } catch (error) {
+            element.remove();
+            throw error;
+        }
+    }
 
     let sK = [];
     let sY = [];
@@ -925,83 +960,94 @@
         }
     };
 
-    window.onload = function() {
-        liff
-            .init({
-                liffId: LIFF_ID
-            })
-            .then(() => {
-                if (!liff.isLoggedIn()) {
-                    liff.login();
-                    return;
-                }
+    function resetDashboard() {
+        swiperInstance?.destroy();
+        swiperInstance = null;
+        for (const chart of [c1, c2, c3, c4]) chart?.destroy();
+        c1 = c2 = c3 = c4 = null;
+        allData = null;
+        for (const slide of dashboardSlides) {
+            for (const node of slide.querySelectorAll('[id^="cards-"], [id^="year-"], [id^="drop-"]')) node.replaceChildren();
+            slide.remove();
+        }
+        for (const [node, text] of dashboardLabels) node.textContent = text;
+    }
 
-                const accessToken =
-                    liff.getAccessToken();
-
-                if (!accessToken) {
-                    throw new Error(
-                        'LIFF access token is unavailable.'
-                    );
-                }
-
-                return init(accessToken);
-            })
-            .catch(error => {
-                document
-                    .getElementById(
-                        'loading-text'
-                    )
-                    .innerText =
-                        'LIFF Init Error: ' +
-                        error;
-            });
-    };
-
-    async function init(accessToken) {
+    async function loadDashboard() {
+        dashboardLoad?.abort();
+        const request = new AbortController();
+        dashboardLoad = request;
+        const { signal } = request;
+        const timer = setTimeout(() => request.abort(new Error('dashboard_timeout')), 15_000);
+        const loading = document.getElementById('loading');
+        const dashboard = document.getElementById('dashboard-app');
+        const status = document.getElementById('loading-text');
+        const retry = document.getElementById('dashboard-retry');
+        const spinner = document.getElementById('loading-spinner');
+        loading.style.display = '';
+        dashboard.hidden = true;
+        dashboard.inert = true;
+        dashboard.setAttribute('aria-hidden', 'true');
+        resetDashboard();
+        status.textContent = '本人確認中…';
+        retry.hidden = true;
+        spinner.hidden = false;
         try {
-            document
-                .getElementById(
-                    'loading-text'
-                )
-                .innerText =
-                    'Fetching Data...';
-
-            const response =
-                await fetch(
-                    OS_API_URL,
-                    {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type':
-                                'application/json'
-                        },
-                        body:
-                            JSON.stringify({
-                                accessToken
-                            })
-                    }
-                );
-
-            if (!response.ok) {
-                throw new Error(
-                    'OS API HTTP ' +
-                    response.status
-                );
+            await Promise.all(dashboardDependencies.map(([name, url]) => loadDashboardDependency(name, url, signal)));
+            await withinLoadDeadline(liff.init({ liffId: LIFF_ID }), signal);
+            if (!liff.isLoggedIn()) {
+                liff.login();
+                return;
             }
-
-            allData =
-                await response.json();
-
-            if (
-                allData.status !==
-                'success'
-            ) {
-                throw new Error(
-                    allData.message ||
-                    'データ取得に失敗しました。'
-                );
+            const accessToken = liff.getAccessToken();
+            if (!accessToken) throw new Error('dashboard_identity_unavailable');
+            status.textContent = 'ダッシュボードを取得中…';
+            const data = await withinLoadDeadline((async () => {
+                const response = await fetch(OS_API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ accessToken }),
+                    cache: 'no-store',
+                    signal,
+                });
+                if (response.status === 401 || response.status === 403) throw new Error('dashboard_identity_unavailable');
+                if (!response.ok) throw new Error('dashboard_unavailable');
+                return response.json();
+            })(), signal);
+            if (dashboardLoad !== request || signal.aborted) return;
+            if (!liff.isLoggedIn() || liff.getAccessToken() !== accessToken) throw new Error('dashboard_identity_unavailable');
+            if (data?.status !== 'success' || !Number.isInteger(data.myInfo?.level) || typeof data.myInfo.userName !== 'string' ||
+                !Array.isArray(data.yearList) || !Array.isArray(data.staffList) || !Array.isArray(data.storeList)) {
+                throw new Error('dashboard_unavailable');
             }
+            dashboard.hidden = false;
+            await renderDashboard(data);
+            if (dashboardLoad === request && !signal.aborted) {
+                if (!liff.isLoggedIn() || liff.getAccessToken() !== accessToken) throw new Error('dashboard_identity_unavailable');
+                dashboardToken = accessToken;
+                dashboard.inert = false;
+                dashboard.removeAttribute('aria-hidden');
+                loading.style.display = 'none';
+            }
+        } catch (error) {
+            if (dashboardLoad !== request) return;
+            dashboard.hidden = true;
+            resetDashboard();
+            status.textContent = error?.message === 'dashboard_dependency_unavailable'
+                ? 'ダッシュボードの表示に必要なファイルを読み込めませんでした。'
+                : error?.message === 'dashboard_identity_unavailable'
+                    ? 'LINEの利用権限を確認できませんでした。'
+                    : signal.aborted ? '時間内に読み込めませんでした。' : 'ダッシュボードを読み込めませんでした。';
+            retry.hidden = false;
+            spinner.hidden = true;
+        } finally {
+            clearTimeout(timer);
+            if (!signal.aborted) request.abort();
+        }
+    }
+
+    async function renderDashboard(data) {
+            allData = data;
 
             const level =
                 allData.myInfo.level;
@@ -1009,42 +1055,10 @@
             const userName =
                 allData.myInfo.userName;
 
-            if (level < 4) {
-                const slide =
-                    document
-                        .getElementById(
-                            'slide-4'
-                        );
-
-                if (slide) {
-                    slide.remove();
-                }
+            const wrapper = document.getElementById('main-wrapper');
+            for (const [index, slide] of dashboardSlides.entries()) {
+                if (level >= index + 1 || index === 0) wrapper.append(slide);
             }
-
-            if (level < 3) {
-                const slide =
-                    document
-                        .getElementById(
-                            'slide-3'
-                        );
-
-                if (slide) {
-                    slide.remove();
-                }
-            }
-
-            if (level < 2) {
-                const slide =
-                    document
-                        .getElementById(
-                            'slide-2'
-                        );
-
-                if (slide) {
-                    slide.remove();
-                }
-            }
-
             swiperInstance =
                 new Swiper(
                     '.swiper',
@@ -1136,40 +1150,17 @@
             renderYears();
             renderDrops();
 
-            await updateM1();
+            const slides = [updateM1, updateM2, updateM3, updateM4];
+            await Promise.all(slides.slice(0, Math.max(1, level)).map(update => update()));
 
-            document
-                .getElementById(
-                    'loading'
-                )
-                .style
-                .display =
-                    'none';
-
-            setTimeout(() => {
-                if (level >= 2) {
-                    updateM2();
-                }
-
-                if (level >= 3) {
-                    updateM3();
-                }
-
-                if (level >= 4) {
-                    updateM4();
-                }
-            }, 300);
-
-        } catch (error) {
-            document
-                .getElementById(
-                    'loading-text'
-                )
-                .innerText =
-                    'Fetch Error: ' +
-                    error;
-        }
     }
+
+    document.getElementById('dashboard-retry').addEventListener('click', loadDashboard);
+    window.addEventListener('DOMContentLoaded', loadDashboard);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && dashboardToken &&
+            (!liff.isLoggedIn() || liff.getAccessToken() !== dashboardToken)) loadDashboard();
+    });
 
     function getF(value, metric) {
         const format =
